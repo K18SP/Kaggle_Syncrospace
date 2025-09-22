@@ -15,7 +15,8 @@ import { doc, setDoc, onSnapshot, DocumentData, addDoc, collection, serverTimest
 import officeMapData from '@/../map.json';
 import { summarizeMeeting } from '@/ai/flows/summarize-meeting';
 import { useRouter } from 'next/navigation';
-import { createRoom, joinRoom, hangUp, startLocalMedia, RoomHandles } from '@/lib/webrtc';
+import { createRoom, joinRoom, hangUp, startLocalMedia, RoomHandles, createMultiUserRoom, hangUpMultiUser, MultiPeerConnection } from '@/lib/webrtc';
+import { debugWebRTCConnection, logMediaStreamInfo, checkBrowserSupport } from '@/lib/webrtc-debug';
 
 const GRID_SIZE = 32;
 const STEP = GRID_SIZE;
@@ -72,8 +73,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
   const [liveParticipants, setLiveParticipants] = useState<Participant[]>(initialParticipants);
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement>(null);
-  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [remoteStreams, setRemoteStreams] = useState<Map<string, MediaStream>>(new Map());
   const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
@@ -81,6 +81,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
   const [isRecording, setIsRecording] = useState(false);
   const [isInCall, setIsInCall] = useState(false);
   const roomHandlesRef = useRef<RoomHandles | null>(null);
+  const multiUserConnectionsRef = useRef<MultiPeerConnection[]>([]);
   const { toast } = useToast();
   
   useEffect(() => {
@@ -123,7 +124,14 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
     let stream: MediaStream;
     const initMedia = async () => {
       try {
+        // Check browser support first
+        const support = checkBrowserSupport();
+        if (!support.WebRTC) {
+          throw new Error('WebRTC not supported in this browser');
+        }
+
         stream = await startLocalMedia({ video: true, audio: true });
+        logMediaStreamInfo(stream, 'Local');
         setLocalStream(stream);
         setHasCameraPermission(true);
         if (videoRef.current) videoRef.current.srcObject = stream;
@@ -141,37 +149,75 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
     }
   }, [toast]);
 
+  // Cleanup WebRTC connections when component unmounts or space changes
+  useEffect(() => {
+    return () => {
+      if (multiUserConnectionsRef.current.length > 0) {
+        hangUpMultiUser(multiUserConnectionsRef.current);
+      }
+      if (roomHandlesRef.current) {
+        hangUp(roomHandlesRef.current);
+      }
+    };
+  }, [spaceId]);
+
   const startOrJoinCall = async () => {
-    if (!localStream) {
+    if (!localStream || !user) {
       toast({ variant: 'destructive', title: 'Media not ready' });
       return;
     }
     try {
-      const roomId = 'default';
-      const roomPath = doc(db, `spaces/${spaceId}/rooms/${roomId}`);
-      const snap = await getDoc(roomPath);
-      let handles: RoomHandles;
-      if (snap.exists()) {
-        handles = await joinRoom(spaceId, roomId, localStream);
-      } else {
-        handles = await createRoom(spaceId, roomId, localStream);
-      }
-      roomHandlesRef.current = handles;
-      setRemoteStream(handles.remoteStream);
-      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = handles.remoteStream;
+      console.log('Starting multi-user call');
+      const connections = await createMultiUserRoom(spaceId, user.uid, localStream);
+      multiUserConnectionsRef.current = connections;
+      
+      // Update remote streams state
+      const newRemoteStreams = new Map<string, MediaStream>();
+      connections.forEach(connection => {
+        newRemoteStreams.set(connection.peerId, connection.remoteStream);
+        
+        // Add debug logging
+        debugWebRTCConnection(connection.peerConnection, connection.peerId);
+        
+        // Update connection state when tracks are received
+        connection.peerConnection.ontrack = (event) => {
+          console.log(`Received track from ${connection.peerId}`);
+          logMediaStreamInfo(event.streams[0], `Remote from ${connection.peerId}`);
+          event.streams[0].getTracks().forEach(track => connection.remoteStream.addTrack(track));
+          setRemoteStreams(prev => new Map(prev.set(connection.peerId, connection.remoteStream)));
+        };
+        
+        connection.peerConnection.onconnectionstatechange = () => {
+          console.log(`Connection with ${connection.peerId}: ${connection.peerConnection.connectionState}`);
+          if (connection.peerConnection.connectionState === 'connected') {
+            connection.isConnected = true;
+          }
+        };
+      });
+      
+      setRemoteStreams(newRemoteStreams);
       setIsInCall(true);
+      toast({ title: 'Call started', description: `Connected with ${connections.length} participants` });
     } catch (e: any) {
+      console.error('Call failed:', e);
       toast({ variant: 'destructive', title: 'Call failed', description: e?.message || 'Unable to start call' });
     }
   };
 
   const endCall = async () => {
     try {
+      console.log('Ending call');
       if (roomHandlesRef.current) await hangUp(roomHandlesRef.current);
+      if (multiUserConnectionsRef.current.length > 0) {
+        await hangUpMultiUser(multiUserConnectionsRef.current);
+        multiUserConnectionsRef.current = [];
+      }
       setIsInCall(false);
-      setRemoteStream(null);
-      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
-    } catch {}
+      setRemoteStreams(new Map());
+      toast({ title: 'Call ended', description: 'Video call has been terminated' });
+    } catch (error) {
+      console.error('Error ending call:', error);
+    }
   };
   
   const updatePositionInDb = async (newPos: {x: number, y: number}) => {
@@ -379,7 +425,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
                 <>
                     {otherParticipants.map(p => (
                         p.phoneNumber ? (
-                        <a key={p.uid} href={`tel:${p.phoneNumber}`}>
+                        <a key={p.uid} href={`tel:${p.phoneNumber}`} title={`Call ${p.name}`}>
                             <Avatar x={p.x || 0} y={p.y || 0} name={p.name} status={p.status} src={p.photoURL} />
                         </a>
                         ) : (
@@ -402,7 +448,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
 
         <div className="absolute bottom-0 left-0 right-0 p-4 flex flex-col items-center">
             
-            <div className="flex gap-4 mb-4">
+            <div className="flex gap-4 mb-4 flex-wrap justify-center">
               <div className={cn(
                   "relative w-48 h-36 transition-all duration-300",
                   isTogetherMode && "w-0 h-0 opacity-0"
@@ -420,22 +466,43 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
                       </div>
                   )}
               </div>
-              <div className={cn(
-                  "relative w-48 h-36 transition-all duration-300",
-                  isTogetherMode && "w-0 h-0 opacity-0"
-              )}>
-                  <video 
-                      ref={remoteVideoRef} 
+              
+              {/* Display remote streams */}
+              {Array.from(remoteStreams.entries()).map(([peerId, stream]) => {
+                const participant = liveParticipants.find(p => p.uid === peerId);
+                return (
+                  <div key={peerId} className={cn(
+                    "relative w-48 h-36 transition-all duration-300",
+                    isTogetherMode && "w-0 h-0 opacity-0"
+                  )}>
+                    <video 
                       className="w-full h-full rounded-md bg-background object-cover" 
                       autoPlay 
-                  />
-                  {!remoteStream && (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border">
-                          <Users className="h-8 w-8 text-muted-foreground" />
-                          <span className="mt-2 text-sm text-muted-foreground">Waiting for others…</span>
-                      </div>
-                  )}
-              </div>
+                      ref={(videoElement) => {
+                        if (videoElement && stream) {
+                          videoElement.srcObject = stream;
+                        }
+                      }}
+                    />
+                    <div className="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded">
+                      {participant?.name || `User ${peerId.slice(0, 8)}`}
+                    </div>
+                  </div>
+                );
+              })}
+              
+              {/* Show waiting message if no remote streams */}
+              {remoteStreams.size === 0 && (
+                <div className={cn(
+                  "relative w-48 h-36 transition-all duration-300",
+                  isTogetherMode && "w-0 h-0 opacity-0"
+                )}>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border">
+                    <Users className="h-8 w-8 text-muted-foreground" />
+                    <span className="mt-2 text-sm text-muted-foreground">Waiting for others…</span>
+                  </div>
+                </div>
+              )}
             </div>
 
              { hasCameraPermission === false && (

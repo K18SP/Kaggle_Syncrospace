@@ -52,6 +52,20 @@ service cloud.firestore {
         allow read, write: if isSignedIn() &&
           request.auth.uid in get(/databases/$(database)/documents/spaces/$(spaceId)).data.members;
       }
+      
+      // WebRTC rooms for video calls
+      match /rooms/{roomId} {
+        allow read, write: if isSignedIn() || isDevelopment();
+        
+        // ICE candidates for WebRTC signaling
+        match /callerCandidates/{candidateId} {
+          allow read, write: if isSignedIn() || isDevelopment();
+        }
+        
+        match /calleeCandidates/{candidateId} {
+          allow read, write: if isSignedIn() || isDevelopment();
+        }
+      }
     }
     
     // Connect channels are readable by members, writable by the creator.
