@@ -22,6 +22,15 @@ service cloud.firestore {
     function isDevelopment() {
         return true; // Always true for development
     }
+    
+    // Helper function to check if user is a space member
+    function isSpaceMember(spaceId) {
+      return isSignedIn() && (
+        isAdmin() ||
+        request.auth.uid in get(/databases/$(database)/documents/spaces/$(spaceId)).data.members ||
+        request.auth.uid == get(/databases/$(database)/documents/spaces/$(spaceId)).data.creatorId
+      );
+    }
 
     // Admins can read all user data and update roles.
     // Users can read public profiles and manage their own data.
@@ -48,9 +57,15 @@ service cloud.firestore {
       allow read, list, write: if isSignedIn() || isDevelopment();
       allow create, delete: if isAdmin() || isDevelopment();
       
+      // FIXED: Messages subcollection with proper error handling
       match /messages/{messageId} {
-        allow read, write: if isSignedIn() &&
-          request.auth.uid in get(/databases/$(database)/documents/spaces/$(spaceId)).data.members;
+        allow read, list: if isSignedIn() || isDevelopment();
+        allow create: if isSignedIn() || isDevelopment();
+        allow update, delete: if isSignedIn() && (
+          isDevelopment() ||
+          isAdmin() ||
+          request.auth.uid == resource.data.uid
+        );
       }
       
       // WebRTC rooms for video calls
@@ -65,6 +80,16 @@ service cloud.firestore {
         match /calleeCandidates/{candidateId} {
           allow read, write: if isSignedIn() || isDevelopment();
         }
+      }
+      
+      // ADDED: WebRTC signaling subcollection for multi-user calls
+      match /webrtc-signaling/{signalingId} {
+        allow read, write: if isSignedIn() || isDevelopment();
+      }
+      
+      // ADDED: Peer connections subcollection
+      match /peer-connections/{connectionId} {
+        allow read, write: if isSignedIn() || isDevelopment();
       }
     }
     

@@ -8,7 +8,7 @@ import { db, auth } from '@/lib/firebase';
 import { useAuthState } from 'react-firebase-hooks/auth';
 
 export default function ConversationPage({ params }: { params: { id: string } }) {
-  const { id: otherUserId } = React.use(params);
+  const { id: otherUserId } = params;
   const [user] = useAuthState(auth);
 
   const [otherUserSnapshot, otherUserLoading] = useDocument(doc(db, 'users', otherUserId));
@@ -33,6 +33,7 @@ export default function ConversationPage({ params }: { params: { id: string } })
           participants={participants as any} 
           spaceId={conversationId} // Using conversationId as the document ID for messages
           spaceName={otherUserData?.name || ''} 
+          mode="conversation"
       />
   );
 }

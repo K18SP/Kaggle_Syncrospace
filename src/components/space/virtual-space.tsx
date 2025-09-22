@@ -1,4 +1,3 @@
-
 'use client';
 import { useState, useEffect, useRef } from 'react';
 import { Avatar } from './avatar';
@@ -11,11 +10,11 @@ import { Alert, AlertDescription, AlertTitle } from '../ui/alert';
 import { Avatar as UiAvatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Card, CardContent } from '../ui/card';
 import { cn } from '@/lib/utils';
-import { doc, setDoc, onSnapshot, DocumentData, addDoc, collection, serverTimestamp, updateDoc, getDoc, arrayRemove } from 'firebase/firestore';
+import { doc, setDoc, onSnapshot, DocumentData, addDoc, collection, serverTimestamp, updateDoc, getDoc, arrayRemove, arrayUnion, query, where, getDocs } from 'firebase/firestore';
 import officeMapData from '@/../map.json';
 import { summarizeMeeting } from '@/ai/flows/summarize-meeting';
 import { useRouter } from 'next/navigation';
-import { createRoom, joinRoom, hangUp, startLocalMedia, RoomHandles, createMultiUserRoom, hangUpMultiUser, MultiPeerConnection } from '@/lib/webrtc';
+import { createRoom, joinRoom, hangUp, startLocalMedia, RoomHandles, createMultiUserRoom, hangUpMultiUser, MultiPeerConnection, watchAndConnectPeers } from '@/lib/webrtc';
 import { debugWebRTCConnection, logMediaStreamInfo, checkBrowserSupport } from '@/lib/webrtc-debug';
 
 const GRID_SIZE = 32;
@@ -30,6 +29,8 @@ interface Participant {
     status?: string;
     x?: number;
     y?: number;
+    hiddenMeetings?: string[];
+    isInCall?: boolean;
 }
 
 const isPositionValid = (pos: { x: number; y: number }) => {
@@ -40,15 +41,25 @@ const isPositionValid = (pos: { x: number; y: number }) => {
     const tileX = Math.floor(avatarCenterX / GRID_SIZE);
     const tileY = Math.floor(avatarCenterY / GRID_SIZE);
 
-    for (const layer of officeMapData.layers) {
+    const layers: any[] = (officeMapData as any).layers || [];
+    for (const layer of layers) {
         // Use a dedicated collision layer, e.g., named 'Tile Layer 8'
         if (layer.type === 'tilelayer' && layer.name === 'Tile Layer 8') { 
-            if (tileX < 0 || tileY < 0 || tileX >= layer.width || tileY >= layer.height) {
+            const layerWidth: number = (layer.width as number) ?? 0;
+            const layerHeight: number = (layer.height as number) ?? 0;
+            const data: number[] = (layer.data as number[]) || [];
+
+            if (layerWidth === 0 || layerHeight === 0 || data.length === 0) {
+                // If layer metadata is missing, skip collision check
+                continue;
+            }
+
+            if (tileX < 0 || tileY < 0 || tileX >= layerWidth || tileY >= layerHeight) {
                 return false;
             }
-            const tileIndex = tileY * layer.width + tileX;
-            if (tileIndex >= 0 && tileIndex < layer.data.length) {
-                const tileGid = layer.data[tileIndex];
+            const tileIndex = tileY * layerWidth + tileX;
+            if (tileIndex >= 0 && tileIndex < data.length) {
+                const tileGid = data[tileIndex];
                 if (tileGid !== 0) {
                     return false; // Collision detected
                 }
@@ -57,7 +68,6 @@ const isPositionValid = (pos: { x: number; y: number }) => {
     }
     return true; // No collision
 };
-
 
 function MapRenderer() {
     return null;
@@ -71,6 +81,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
   const videoRef = useRef<HTMLVideoElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const [liveParticipants, setLiveParticipants] = useState<Participant[]>(initialParticipants);
+  const [allSpaceMembers, setAllSpaceMembers] = useState<Participant[]>([]);
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Map<string, MediaStream>>(new Map());
@@ -82,20 +93,51 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
   const [isInCall, setIsInCall] = useState(false);
   const roomHandlesRef = useRef<RoomHandles | null>(null);
   const multiUserConnectionsRef = useRef<MultiPeerConnection[]>([]);
+  const stopPeerWatcherRef = useRef<null | (() => void)>(null);
   const { toast } = useToast();
   
+  // Enhanced participant tracking - listen to all space members
   useEffect(() => {
-    if (initialParticipants.length === 0) return;
+    if (!spaceId) return;
 
-    const unsubscribes = initialParticipants.map(p => {
-        const userDocRef = doc(db, 'users', p.uid);
+    const fetchSpaceMembers = async () => {
+      try {
+        const spaceDoc = await getDoc(doc(db, 'spaces', spaceId));
+        const spaceData = spaceDoc.data();
+        if (spaceData?.members) {
+          const memberPromises = spaceData.members.map(async (memberId: string) => {
+            const userDoc = await getDoc(doc(db, 'users', memberId));
+            if (userDoc.exists()) {
+              return { uid: userDoc.id, ...userDoc.data() } as Participant;
+            }
+            return null;
+          });
+          
+          const memberResults = await Promise.all(memberPromises);
+          const validMembers = memberResults.filter(member => member !== null) as Participant[];
+          setAllSpaceMembers(validMembers);
+          setLiveParticipants(validMembers);
+        }
+      } catch (error) {
+        console.error('Error fetching space members:', error);
+      }
+    };
+
+    fetchSpaceMembers();
+  }, [spaceId]);
+
+  useEffect(() => {
+    if (!spaceId || allSpaceMembers.length === 0) return;
+
+    const unsubscribes = allSpaceMembers.map(member => {
+        const userDocRef = doc(db, 'users', member.uid);
         return onSnapshot(userDocRef, (doc) => {
             if (doc.exists()) {
                 const updatedParticipant = { uid: doc.id, ...doc.data() } as Participant;
                 setLiveParticipants(prev => {
                     const index = prev.findIndex(part => part.uid === updatedParticipant.uid);
                     
-                    // Check if this participant has left the current space (added to hiddenMeetings)
+                    // Check if this participant has left the current space
                     const hiddenMeetings = updatedParticipant.hiddenMeetings || [];
                     const hasLeftThisSpace = hiddenMeetings.includes(spaceId);
                     
@@ -116,9 +158,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
     });
 
     return () => unsubscribes.forEach(unsub => unsub());
-
-  }, [initialParticipants.map(p => p.uid).join(','), spaceId]); 
-
+  }, [allSpaceMembers, spaceId]);
 
   useEffect(() => {
     let stream: MediaStream;
@@ -161,43 +201,71 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
     };
   }, [spaceId]);
 
+  // Enhanced call management
   const startOrJoinCall = async () => {
     if (!localStream || !user) {
       toast({ variant: 'destructive', title: 'Media not ready' });
       return;
     }
+    
     try {
-      console.log('Starting multi-user call');
-      const connections = await createMultiUserRoom(spaceId, user.uid, localStream);
-      multiUserConnectionsRef.current = connections;
-      
-      // Update remote streams state
-      const newRemoteStreams = new Map<string, MediaStream>();
-      connections.forEach(connection => {
-        newRemoteStreams.set(connection.peerId, connection.remoteStream);
-        
-        // Add debug logging
-        debugWebRTCConnection(connection.peerConnection, connection.peerId);
-        
-        // Update connection state when tracks are received
-        connection.peerConnection.ontrack = (event) => {
-          console.log(`Received track from ${connection.peerId}`);
-          logMediaStreamInfo(event.streams[0], `Remote from ${connection.peerId}`);
-          event.streams[0].getTracks().forEach(track => connection.remoteStream.addTrack(track));
-          setRemoteStreams(prev => new Map(prev.set(connection.peerId, connection.remoteStream)));
-        };
-        
-        connection.peerConnection.onconnectionstatechange = () => {
-          console.log(`Connection with ${connection.peerId}: ${connection.peerConnection.connectionState}`);
-          if (connection.peerConnection.connectionState === 'connected') {
-            connection.isConnected = true;
-          }
-        };
+      // Update user's call status in database
+      await updateDoc(doc(db, 'users', user.uid), {
+        isInCall: true,
+        currentSpaceId: spaceId,
+        lastUpdated: serverTimestamp(),
       });
+
+      // Ensure membership before starting peer discovery
+      const spaceDoc = await getDoc(doc(db, 'spaces', spaceId));
+      const currentMembers: string[] = (spaceDoc.data()?.members || []) as string[];
+      if (!currentMembers.includes(user.uid)) {
+        await updateDoc(doc(db, 'spaces', spaceId), {
+          members: arrayUnion(user.uid),
+          lastActivity: new Date().toISOString(),
+        });
+      }
+
+      console.log('Starting multi-user call for all space members:', currentMembers);
       
-      setRemoteStreams(newRemoteStreams);
+      // Clear existing remote streams
+      setRemoteStreams(new Map());
+
+      // Start dynamic peer watcher for ALL space members
+      const manager = watchAndConnectPeers(
+        spaceId,
+        user.uid,
+        localStream,
+        (peerId, stream) => {
+          console.log('Received remote stream from peer:', peerId);
+          logMediaStreamInfo(stream, `Remote-${peerId}`);
+          setRemoteStreams(prev => {
+            const updated = new Map(prev);
+            updated.set(peerId, stream);
+            console.log('Updated remote streams count:', updated.size);
+            return updated;
+          });
+        },
+        (peerId) => {
+          console.log('Removing remote stream for peer:', peerId);
+          setRemoteStreams(prev => {
+            const updated = new Map(prev);
+            updated.delete(peerId);
+            console.log('Updated remote streams count after removal:', updated.size);
+            return updated;
+          });
+        }
+      );
+      
+      stopPeerWatcherRef.current = manager.stop;
+      multiUserConnectionsRef.current = manager.getConnections();
+
       setIsInCall(true);
-      toast({ title: 'Call started', description: `Connected with ${connections.length} participants` });
+      toast({ title: 'Call started', description: 'Connecting to all participants...' });
+      
+      // Debug: Log current participants
+      console.log('Current participants in call:', liveParticipants.map(p => ({ uid: p.uid, name: p.name })));
+      
     } catch (e: any) {
       console.error('Call failed:', e);
       toast({ variant: 'destructive', title: 'Call failed', description: e?.message || 'Unable to start call' });
@@ -207,6 +275,20 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
   const endCall = async () => {
     try {
       console.log('Ending call');
+      
+      // Update user's call status in database
+      if (user) {
+        await updateDoc(doc(db, 'users', user.uid), {
+          isInCall: false,
+          currentSpaceId: null,
+          lastUpdated: serverTimestamp(),
+        });
+      }
+
+      if (stopPeerWatcherRef.current) {
+        stopPeerWatcherRef.current();
+        stopPeerWatcherRef.current = null;
+      }
       if (roomHandlesRef.current) await hangUp(roomHandlesRef.current);
       if (multiUserConnectionsRef.current.length > 0) {
         await hangUpMultiUser(multiUserConnectionsRef.current);
@@ -352,6 +434,11 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
         localStream.getTracks().forEach(track => track.stop());
     }
     
+    // End call before leaving
+    if (isInCall) {
+      await endCall();
+    }
+    
     // Remove user from the space and clean up their data
     if (user) {
       try {
@@ -374,6 +461,8 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
         await updateDoc(userDocRef, {
           pendingSpaces: updatedPendingSpaces,
           hiddenMeetings: updatedHiddenMeetings,
+          isInCall: false,
+          currentSpaceId: null,
           lastUpdated: serverTimestamp(),
         });
         
@@ -415,7 +504,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
                                 </UiAvatar>
                                 </CardContent>
                                 <div className="p-2 text-center text-sm font-medium bg-background/80">
-                                    {p.name}
+                                    {p.name} {p.uid === user?.uid && '(You)'}
                                 </div>
                             </Card>
                         ))}
@@ -448,64 +537,102 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
 
         <div className="absolute bottom-0 left-0 right-0 p-4 flex flex-col items-center">
             
-            <div className="flex gap-4 mb-4 flex-wrap justify-center">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 mb-4 w-full max-w-6xl">
+              {/* Local video stream */}
               <div className={cn(
-                  "relative w-48 h-36 transition-all duration-300",
-                  isTogetherMode && "w-0 h-0 opacity-0"
+                  "relative w-full aspect-video transition-all duration-300 border-2",
+                  isTogetherMode && "w-0 h-0 opacity-0",
+                  isInCall ? "border-blue-500" : "border-gray-300"
               )}>
                   <video 
                       ref={videoRef} 
                       className="w-full h-full rounded-md bg-background object-cover" 
                       autoPlay 
+                      playsInline
                       muted 
+                      onLoadedMetadata={(e) => {
+                        const el = e.currentTarget as HTMLVideoElement;
+                        try { el.play().catch(() => {}); } catch {}
+                      }}
                   />
                   {(isCameraOff || hasCameraPermission === false) && (
                       <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border">
-                          <VideoOff className="h-8 w-8 text-muted-foreground" />
+                          <UiAvatar className="h-16 w-16">
+                              <AvatarImage src={user?.photoURL} alt={user?.displayName || 'You'} />
+                              <AvatarFallback>{user?.displayName?.charAt(0).toUpperCase() || 'Y'}</AvatarFallback>
+                          </UiAvatar>
                           <span className="mt-2 text-sm text-muted-foreground">Camera is off</span>
                       </div>
                   )}
+                  <div className="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded">
+                    You {isInCall && '(In Call)'}
+                  </div>
               </div>
               
-              {/* Display remote streams */}
-              {Array.from(remoteStreams.entries()).map(([peerId, stream]) => {
-                const participant = liveParticipants.find(p => p.uid === peerId);
-                return (
-                  <div key={peerId} className={cn(
-                    "relative w-48 h-36 transition-all duration-300",
-                    isTogetherMode && "w-0 h-0 opacity-0"
-                  )}>
-                    <video 
-                      className="w-full h-full rounded-md bg-background object-cover" 
-                      autoPlay 
-                      ref={(videoElement) => {
-                        if (videoElement && stream) {
-                          videoElement.srcObject = stream;
-                        }
-                      }}
-                    />
-                    <div className="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded">
-                      {participant?.name || `User ${peerId.slice(0, 8)}`}
+              {/* Display remote streams for all other participants */}
+              {liveParticipants
+                .filter(p => p.uid !== user?.uid) // Exclude current user
+                .map(participant => {
+                  const stream = remoteStreams.get(participant.uid);
+                  const hasStream = stream && stream.getVideoTracks().length > 0;
+                  
+                  return (
+                    <div key={participant.uid} className={cn(
+                      "relative w-full aspect-video transition-all duration-300 border-2",
+                      isTogetherMode && "w-0 h-0 opacity-0",
+                      hasStream ? "border-green-500" : "border-gray-300"
+                    )}>
+                      {hasStream ? (
+                        <video 
+                          className="w-full h-full rounded-md bg-background object-cover" 
+                          autoPlay 
+                          playsInline
+                          ref={(videoElement) => {
+                            if (videoElement && stream) {
+                              videoElement.srcObject = stream;
+                              videoElement.onloadedmetadata = () => {
+                                try { 
+                                  videoElement.play().catch(console.error); 
+                                } catch (e) {
+                                  console.error('Error playing video:', e);
+                                }
+                              };
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border">
+                          <UiAvatar className="h-16 w-16">
+                            <AvatarImage src={participant.photoURL} alt={participant.name} />
+                            <AvatarFallback>{participant.name?.charAt(0).toUpperCase()}</AvatarFallback>
+                          </UiAvatar>
+                          <span className="mt-2 text-sm text-muted-foreground">
+                            {isInCall ? 'Connecting...' : 'Not in call'}
+                          </span>
+                        </div>
+                      )}
+                      <div className="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded">
+                        {participant.name} {hasStream ? '(Connected)' : '(Waiting)'}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
               
-              {/* Show waiting message if no remote streams */}
-              {remoteStreams.size === 0 && (
+              {/* Show message when no other participants */}
+              {liveParticipants.filter(p => p.uid !== user?.uid).length === 0 && (
                 <div className={cn(
-                  "relative w-48 h-36 transition-all duration-300",
+                  "relative w-full aspect-video transition-all duration-300",
                   isTogetherMode && "w-0 h-0 opacity-0"
                 )}>
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-background rounded-md border border-dashed">
                     <Users className="h-8 w-8 text-muted-foreground" />
-                    <span className="mt-2 text-sm text-muted-foreground">Waiting for others…</span>
+                    <span className="mt-2 text-sm text-muted-foreground">No other participants</span>
                   </div>
                 </div>
               )}
             </div>
 
-             { hasCameraPermission === false && (
+            {hasCameraPermission === false && (
                 <Alert variant="destructive" className="max-w-md mb-4">
                     <AlertTitle>Camera Access Required</AlertTitle>
                     <AlertDescription>
@@ -517,7 +644,7 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
             <div className="flex items-center gap-4 rounded-full bg-background/80 p-3 shadow-lg backdrop-blur-sm">
                 {!isInCall ? (
                   <Button variant="default" className="rounded-full h-12" onClick={startOrJoinCall}>
-                    Start Call
+                    Start Call ({liveParticipants.length} participants)
                   </Button>
                 ) : (
                   <Button variant="destructive" size="icon" className="rounded-full h-12 w-12" onClick={endCall}>
@@ -533,13 +660,20 @@ export function VirtualSpace({ participants: initialParticipants, spaceId }: { p
                 <Button variant={isTogetherMode ? "secondary" : "outline"} size="icon" className="rounded-full h-12 w-12" onClick={() => setIsTogetherMode(!isTogetherMode)}>
                     <Users />
                 </Button>
-                 <Button variant={isRecording ? "destructive" : "outline"} size="icon" className="rounded-full h-12 w-12" onClick={handleToggleRecording}>
+                <Button variant={isRecording ? "destructive" : "outline"} size="icon" className="rounded-full h-12 w-12" onClick={handleToggleRecording}>
                     {isRecording ? <Dot className="animate-pulse" /> : <CircleDot />}
                 </Button>
                 <Button variant="outline" className="rounded-full h-12" onClick={handleLeave}>
                     Leave Meeting
                 </Button>
             </div>
+            
+            {/* Debug info */}
+            {process.env.NODE_ENV === 'development' && (
+              <div className="mt-4 text-xs text-muted-foreground text-center">
+                Debug: {liveParticipants.length} participants, {remoteStreams.size} remote streams, {isInCall ? 'In call' : 'Not in call'}
+              </div>
+            )}
         </div>
     </div>
   );

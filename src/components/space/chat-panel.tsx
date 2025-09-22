@@ -24,6 +24,7 @@ interface ChatPanelProps {
     participants: Participant[];
     spaceName: string;
     spaceId: string;
+    mode?: 'space' | 'conversation';
 }
 
 interface Message {
@@ -37,7 +38,7 @@ interface Message {
     readBy?: string[];
 }
 
-export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) {
+export function ChatPanel({ participants, spaceName, spaceId, mode = 'space' }: ChatPanelProps) {
     const [user] = useAuthState(auth);
     const [newMessage, setNewMessage] = useState('');
     const [messages, setMessages] = useState<Message[]>([]);
@@ -53,8 +54,9 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
             return;
         }
 
-        console.log('Setting up chat listener for space:', spaceId);
-        const messagesRef = collection(db, 'spaces', spaceId, 'messages');
+        const basePath = mode === 'conversation' ? ['conversations', spaceId, 'messages'] : ['spaces', spaceId, 'messages'];
+        console.log('Setting up chat listener for', mode, spaceId);
+        const messagesRef = collection(db, basePath[0], basePath[1], basePath[2]);
         const q = query(messagesRef, orderBy('timestamp', 'asc'));
 
         const unsubscribe = onSnapshot(
@@ -79,7 +81,7 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
         );
 
         return () => unsubscribe();
-    }, [spaceId]);
+    }, [spaceId, mode]);
 
     // Auto-scroll to bottom when new messages arrive
     useEffect(() => {
@@ -96,8 +98,9 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
         );
 
         if (unreadMessages.length > 0) {
+            const basePath = mode === 'conversation' ? ['conversations', spaceId, 'messages'] : ['spaces', spaceId, 'messages'];
             const batch = unreadMessages.map(msg => {
-                const messageRef = doc(db, 'spaces', spaceId, 'messages', msg.id);
+                const messageRef = doc(db, basePath[0], basePath[1], basePath[2], msg.id);
                 return updateDoc(messageRef, {
                     readBy: arrayUnion(user.uid)
                 });
@@ -105,7 +108,7 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
 
             Promise.all(batch).catch(console.error);
         }
-    }, [messages, user, spaceId]);
+    }, [messages, user, spaceId, mode]);
 
     const handleSendMessage = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -116,9 +119,9 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
 
         try {
             const senderName = user.displayName || user.email?.split('@')[0] || 'User';
-            console.log('Sending message:', { senderName, message: newMessage.trim(), spaceId });
-            
-            await addDoc(collection(db, 'spaces', spaceId, 'messages'), {
+            console.log('Sending message:', { senderName, message: newMessage.trim(), spaceId, mode });
+            const basePath = mode === 'conversation' ? ['conversations', spaceId, 'messages'] : ['spaces', spaceId, 'messages'];
+            await addDoc(collection(db, basePath[0], basePath[1], basePath[2]), {
                 uid: user.uid,
                 name: senderName,
                 avatar: user.photoURL || null,
@@ -141,8 +144,8 @@ export function ChatPanel({ participants, spaceName, spaceId }: ChatPanelProps) 
 
         try {
             const senderName = user.displayName || user.email?.split('@')[0] || 'User';
-            
-            await addDoc(collection(db, 'spaces', spaceId, 'messages'), {
+            const basePath = mode === 'conversation' ? ['conversations', spaceId, 'messages'] : ['spaces', spaceId, 'messages'];
+            await addDoc(collection(db, basePath[0], basePath[1], basePath[2]), {
                 uid: user.uid,
                 name: senderName,
                 avatar: user.photoURL || null,

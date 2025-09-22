@@ -39,6 +39,11 @@ export type MultiPeerConnection = {
   unsubscribeCandidates?: () => void;
 };
 
+export type PeerManager = {
+  stop: () => void;
+  getConnections: () => MultiPeerConnection[];
+};
+
 export async function startLocalMedia(constraints: MediaStreamConstraints = { video: true, audio: true }) {
   const stream = await navigator.mediaDevices.getUserMedia(constraints);
   return stream;
@@ -297,16 +302,28 @@ export async function createPeerConnection(
       }
     };
   } else {
-    // Wait for offer and create answer
-    const roomSnapshot = await getDoc(roomRef);
-    const roomData = roomSnapshot.data();
-    
+    // Wait for offer and create answer (handle race where caller hasn't written offer yet)
+    let roomData = (await getDoc(roomRef)).data();
     if (!roomData?.offer) {
-      throw new Error(`No offer found for peer ${peerId}`);
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          unsubscribe();
+          reject(new Error(`Timed out waiting for offer from ${peerId}`));
+        }, 15000);
+        const unsubscribe = onSnapshot(roomRef, snap => {
+          const data = snap.data();
+          if (data?.offer) {
+            clearTimeout(timeout);
+            unsubscribe();
+            roomData = data;
+            resolve();
+          }
+        });
+      });
     }
-    
+
     console.log(`Setting remote description from ${peerId}`);
-    await peerConnection.setRemoteDescription(new RTCSessionDescription(roomData.offer));
+    await peerConnection.setRemoteDescription(new RTCSessionDescription(roomData!.offer));
     
     const answer = await peerConnection.createAnswer();
     await peerConnection.setLocalDescription(answer);
@@ -353,4 +370,63 @@ export async function hangUpMultiUser(connections: MultiPeerConnection[]) {
   }
 }
 
+
+// Dynamically watch space members and manage peer connections accordingly
+export function watchAndConnectPeers(
+  spaceId: string,
+  userId: string,
+  localStream: MediaStream,
+  onPeerStream: (peerId: string, stream: MediaStream) => void,
+  onPeerLeft?: (peerId: string) => void
+): PeerManager {
+  const connectionsByPeerId = new Map<string, MultiPeerConnection>();
+
+  const spaceRef = doc(db, 'spaces', spaceId);
+  const unsubscribe = onSnapshot(spaceRef, async snapshot => {
+    const data = snapshot.data();
+    const members: string[] = data?.members || [];
+    const others = members.filter(id => id !== userId);
+
+    // Create connections for new peers
+    for (const peerId of others) {
+      if (!connectionsByPeerId.has(peerId)) {
+        try {
+          const conn = await createPeerConnection(spaceId, userId, peerId, localStream);
+          connectionsByPeerId.set(peerId, conn);
+          // Trigger whenever new remote tracks come in
+          conn.peerConnection.ontrack = event => {
+            event.streams[0].getTracks().forEach(track => conn.remoteStream.addTrack(track));
+            onPeerStream(peerId, conn.remoteStream);
+          };
+        } catch (e) {
+          console.error(`Failed to connect to ${peerId}:`, e);
+        }
+      }
+    }
+
+    // Remove connections for peers who left
+    for (const [peerId, conn] of Array.from(connectionsByPeerId.entries())) {
+      if (!others.includes(peerId)) {
+        try {
+          conn.peerConnection.getSenders().forEach(sender => sender.track && sender.track.stop());
+          conn.peerConnection.close();
+          conn.unsubscribeCandidates && conn.unsubscribeCandidates();
+        } catch (e) {
+          console.error(`Error closing connection for ${peerId}:`, e);
+        }
+        connectionsByPeerId.delete(peerId);
+        onPeerLeft && onPeerLeft(peerId);
+      }
+    }
+  });
+
+  return {
+    stop: () => {
+      unsubscribe();
+      hangUpMultiUser(Array.from(connectionsByPeerId.values()));
+      connectionsByPeerId.clear();
+    },  
+    getConnections: () => Array.from(connectionsByPeerId.values()),
+  };
+}
 

@@ -6,7 +6,7 @@ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { ChatPanel } from '@/components/space/chat-panel';
 import { Hash, Users, UserPlus } from 'lucide-react';
 import { useDocument, useCollection } from 'react-firebase-hooks/firestore';
-import { doc, collection, query, where, updateDoc, serverTimestamp, Timestamp, getDoc, getDocs, deleteDoc } from 'firebase/firestore';
+import { doc, collection, query, where, updateDoc, serverTimestamp, Timestamp, getDoc, getDocs, deleteDoc, arrayUnion } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuthState } from 'react-firebase-hooks/auth';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -22,6 +22,22 @@ export default function SpacePage({ params }: { params: { id: string } }) {
   const spaceData = spaceSnapshot?.data();
   const memberIds = spaceData?.members || [];
   const isAdmin = !!user && user.uid === spaceData?.creatorId;
+
+  // Ensure current user is a member of this space for WebRTC discovery
+  React.useEffect(() => {
+    const addSelfToMembers = async () => {
+      try {
+        if (!user || !spaceSnapshot?.exists()) return;
+        const currentMembers: string[] = (spaceSnapshot.data()?.members || []) as string[];
+        if (!currentMembers.includes(user.uid)) {
+          await updateDoc(spaceRef, { members: arrayUnion(user.uid), lastActivity: new Date().toISOString() });
+        }
+      } catch (e) {
+        console.error('Failed to add user to space members:', e);
+      }
+    };
+    addSelfToMembers();
+  }, [user?.uid, spaceSnapshot?.exists(), spaceRef]);
 
   // Fetch all users who are members of this space
   const usersRef = collection(db, 'users');
